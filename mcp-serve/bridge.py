@@ -13,6 +13,7 @@ Hermes' own tool surface; ``--tools-only`` serves that slice alone, with no mess
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
@@ -494,6 +495,34 @@ def _platform_matches(wanted: Optional[str], actual: str) -> bool:
     return not wanted or actual.lower() == wanted.lower()
 
 
+def _msg_id_int(value) -> Optional[int]:
+    try:
+        return int(str(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _id_older(msg_id, anchor) -> bool:
+    """True when *msg_id* is strictly older than *anchor*; ids are insertion-ordered integers."""
+    a, b = _msg_id_int(msg_id), _msg_id_int(anchor)
+    if a is None or b is None:
+        return str(msg_id) < str(anchor)
+    return a < b
+
+
+def _encode_cursor(message_id: str) -> str:
+    """Opaque next-cursor: the oldest id in the page, url-safe base64. Stateless by design."""
+    return base64.urlsafe_b64encode(str(message_id).encode()).decode().rstrip("=")
+
+
+def _decode_cursor(cursor: str) -> str:
+    """Decoded message id, or "" when the cursor is not one this tool issued."""
+    try:
+        return base64.urlsafe_b64decode(str(cursor) + "=" * (-len(str(cursor)) % 4)).decode()
+    except Exception:
+        return ""
+
+
 class _ToolHandlers:
     """The MCP tool handlers; each method named in _TOOL_NAMES is registered as one tool.
 
@@ -558,17 +587,36 @@ class _ToolHandlers:
             "total_tokens": entry.get("total_tokens", 0),
         }, indent=2)
 
-    def messages_read(self, session_key: str, limit: int = 50) -> str:
-        """Read recent messages from a conversation.
+    def messages_read(self, session_key: str, limit: int = 50, order: str = "desc",
+                      cursor: Optional[str] = None, before_id: Optional[str] = None,
+                      after_id: Optional[str] = None) -> str:
+        """Read messages from a conversation, newest first.
 
-        Returns the message history in chronological order with role, content,
-        and timestamp for each message.
+        Returns a page of the message history in newest-first order by default, with
+        role, content and timestamp for each message. Pass the returned next_cursor as
+        cursor to page further back without duplicates or gaps.
 
         Args:
             session_key: The session key from conversations_list
             limit: Maximum number of messages to return (default 50, most recent)
+            order: "desc" (default, newest first) or "asc" (oldest first within the page)
+            cursor: next_cursor from a previous call; returns the page strictly older than it
+            before_id: Compatibility alias for cursor: strictly older than this message id
+            after_id: Only messages strictly newer than this message id
         """
         limit = _coerce_int(limit, default=50, minimum=1, maximum=200)
+        order = str(order or "desc").strip().lower()
+        if order not in {"asc", "desc"}:
+            return json.dumps({"error": f"Invalid order: {order}. Must be asc or desc"})
+        if cursor and (before_id or after_id):
+            return json.dumps({"error": "cursor cannot be combined with before_id/after_id; pass exactly one anchor"})
+        anchor = None
+        if cursor:
+            anchor = _decode_cursor(cursor)
+            if not anchor:
+                return json.dumps({"error": f"Invalid cursor: {cursor}"})
+        elif before_id:
+            anchor = before_id
         all_messages, error = _conversation_messages(session_key)
         if error:
             return error
@@ -579,9 +627,20 @@ class _ToolHandlers:
             if content:
                 filtered.append({"id": str(msg.get("id", "")), "role": role,
                                  "content": content[:2000], "timestamp": msg.get("timestamp", "")})
-        messages = filtered[-limit:]
+        pool = filtered
+        if after_id:
+            pool = [m for m in pool if _id_older(after_id, m["id"])]
+        if anchor is not None:
+            pool = [m for m in pool if _id_older(m["id"], anchor)]
+        messages = pool[-limit:]  # newest page of the window
+        next_cursor = None
+        if messages and any(_id_older(m["id"], messages[0]["id"]) for m in pool):
+            next_cursor = _encode_cursor(messages[0]["id"])
+        if order == "desc":
+            messages = messages[::-1]
         return json.dumps({"session_key": session_key, "count": len(messages),
-                           "total_in_session": len(filtered), "messages": messages}, indent=2)
+                           "total_in_session": len(filtered), "order": order,
+                           "next_cursor": next_cursor, "messages": messages}, indent=2)
 
     def attachments_fetch(self, session_key: str, message_id: str) -> str:
         """List non-text attachments for a message in a conversation.
